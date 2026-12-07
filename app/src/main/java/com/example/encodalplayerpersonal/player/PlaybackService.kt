@@ -5,37 +5,47 @@ import android.content.Intent
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
-import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
-import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
-import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
-import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.example.encodalplayerpersonal.EncodalApplication
 import com.example.encodalplayerpersonal.MainActivity
 import com.example.encodalplayerpersonal.data.local.DecoderMode
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegMediaSourceFactory
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 
+/** Marks a MediaItem so PlaybackService opens it with FFmpeg's libavformat demuxer. */
+const val FFMPEG_SOURCE_KEY = "encodal_ffmpeg_source"
+
 /** Lets the player switch to software decoding for the current session after a decoder failure. */
 object DecoderOverride {
   @Volatile var mode: DecoderMode? = null
 }
 
-/** Some phones hang on their hardware AAC decoder; this switches audio to the software one. */
+/** Some phones hang on their hardware AAC decoder; this switches audio to the software/FFmpeg one. */
 object AudioDecoderOverride {
   @Volatile var softwareFirst: Boolean = false
 }
@@ -44,7 +54,7 @@ object PlayerSessionBridge {
   private val _audioSessionId = MutableStateFlow(0)
   val audioSessionId: StateFlow<Int> = _audioSessionId.asStateFlow()
 
-  private val _videoDecoderName = MutableStateFlow("HW")
+  private val _videoDecoderName = MutableStateFlow("HW+")
   val videoDecoderName: StateFlow<String> = _videoDecoderName.asStateFlow()
 
   private val _audioDecoderName = MutableStateFlow("")
@@ -63,6 +73,114 @@ object PlayerSessionBridge {
   }
 }
 
+@OptIn(UnstableApi::class)
+private class EncodalMediaSourceFactory(
+  private val defaultFactory: DefaultMediaSourceFactory,
+  private val ffmpegFactory: FfmpegMediaSourceFactory?,
+) : MediaSource.Factory {
+
+  override fun setDrmSessionManagerProvider(
+    drmSessionManagerProvider: DrmSessionManagerProvider,
+  ): MediaSource.Factory {
+    defaultFactory.setDrmSessionManagerProvider(drmSessionManagerProvider)
+    return this
+  }
+
+  override fun setLoadErrorHandlingPolicy(
+    loadErrorHandlingPolicy: LoadErrorHandlingPolicy,
+  ): MediaSource.Factory {
+    defaultFactory.setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
+    return this
+  }
+
+  override fun getSupportedTypes(): IntArray = defaultFactory.supportedTypes
+
+  override fun createMediaSource(mediaItem: MediaItem): MediaSource {
+    val useFfmpeg = ffmpegFactory != null && shouldUseFfmpegSource(mediaItem)
+    return if (useFfmpeg) {
+      runCatching { ffmpegFactory!!.createMediaSource(mediaItem) }
+        .getOrElse { defaultFactory.createMediaSource(mediaItem) }
+    } else {
+      defaultFactory.createMediaSource(mediaItem)
+    }
+  }
+
+  private fun shouldUseFfmpegSource(mediaItem: MediaItem): Boolean {
+    val local = mediaItem.localConfiguration ?: return false
+    if (local.drmConfiguration != null) return false
+    if (local.customCacheKey == FFMPEG_SOURCE_KEY) return true
+
+    val uriStr = local.uri.toString().lowercase()
+    val mime = local.mimeType.orEmpty().lowercase()
+    // Adaptive streaming manifests must go through Media3's HLS / DASH / SS / RTSP factories.
+    if (
+      uriStr.startsWith("rtsp://") ||
+        uriStr.contains(".m3u8") ||
+        uriStr.contains(".mpd") ||
+        uriStr.contains(".ism") ||
+        mime.contains("mpegurl") ||
+        mime.contains("dash+xml") ||
+        mime.contains("ms-sstr")
+    ) {
+      return false
+    }
+
+    if (FFMPEG_CONTAINER_MIMES.any { mime == it }) return true
+    val path = local.uri.path?.lowercase().orEmpty()
+    val checkTarget = if (path.isNotBlank()) path else uriStr.substringBefore('?')
+    return FFMPEG_CONTAINER_EXTENSIONS.any { checkTarget.endsWith(it) }
+  }
+
+  companion object {
+    private val FFMPEG_CONTAINER_EXTENSIONS =
+      listOf(
+        ".avi",
+        ".wmv",
+        ".asf",
+        ".rmvb",
+        ".rm",
+        ".vob",
+        ".mpg",
+        ".mpeg",
+        ".m2ts",
+        ".mts",
+        ".divx",
+        ".flv",
+        ".f4v",
+        ".mxf",
+        ".3g2",
+        ".wma",
+        ".ac3",
+        ".eac3",
+        ".dts",
+        ".mka",
+        ".aiff",
+      )
+
+    private val FFMPEG_CONTAINER_MIMES =
+      setOf(
+        "video/x-msvideo",
+        "video/avi",
+        "video/msvideo",
+        "video/x-ms-wmv",
+        "video/x-ms-asf",
+        "application/vnd.ms-asf",
+        "application/vnd.rn-realmedia",
+        "application/vnd.rn-realmedia-vbr",
+        "video/mpeg",
+        "video/mp2p",
+        "video/mp2t",
+        "video/x-flv",
+        "video/divx",
+        "audio/x-ms-wma",
+        "audio/ac3",
+        "audio/eac3",
+        "audio/vnd.dts",
+        "audio/vnd.dts.hd",
+      )
+  }
+}
+
 class PlaybackService : MediaSessionService() {
   private var mediaSession: MediaSession? = null
 
@@ -78,6 +196,7 @@ class PlaybackService : MediaSessionService() {
         }
         .getOrNull()
     val decoderMode = startupSettings?.decoderMode ?: DecoderMode.HW_PLUS
+    val ffmpegAvailable = runCatching { FfmpegLibrary.isAvailable() }.getOrDefault(false)
 
     val codecSelector =
       MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
@@ -87,35 +206,64 @@ class PlaybackService : MediaSessionService() {
             requiresSecureDecoder,
             requiresTunnelingDecoder,
           )
-        if (mimeType.startsWith("audio/") && AudioDecoderOverride.softwareFirst) {
-          return@MediaCodecSelector all.sortedBy { if (it.softwareOnly) 0 else 1 }
+        val activeMode = DecoderOverride.mode ?: decoderMode
+
+        // Route compressed audio through FFmpeg in HW+ / SW / fallback modes so buggy OEM/c2
+        // AAC decoders never hang at 0:00, and multi-channel AC3/DTS/TrueHD/ALAC play natively.
+        if (mimeType.startsWith("audio/")) {
+          if (
+            ffmpegAvailable &&
+              FfmpegLibrary.supportsFormat(mimeType) &&
+              (AudioDecoderOverride.softwareFirst || activeMode != DecoderMode.HW)
+          ) {
+            return@MediaCodecSelector emptyList()
+          }
+          if (AudioDecoderOverride.softwareFirst) {
+            return@MediaCodecSelector all.sortedBy { if (it.softwareOnly) 0 else 1 }
+          }
+          return@MediaCodecSelector when (activeMode) {
+            DecoderMode.HW -> all.filter { !it.softwareOnly }.ifEmpty { all }
+            DecoderMode.SW -> all.sortedBy { if (it.softwareOnly) 0 else 1 }
+            DecoderMode.HW_PLUS -> all.sortedBy { if (it.softwareOnly) 1 else 0 }
+          }
         }
-        when (DecoderOverride.mode ?: decoderMode) {
+
+        when (activeMode) {
           DecoderMode.HW -> all.filter { !it.softwareOnly }.ifEmpty { all }
-          DecoderMode.SW -> all.sortedBy { if (it.softwareOnly) 0 else 1 }
-          DecoderMode.HW_PLUS -> all
+          DecoderMode.SW -> {
+            if (ffmpegAvailable && FfmpegLibrary.supportsFormat(mimeType)) {
+              emptyList()
+            } else {
+              all.filter { it.softwareOnly }.ifEmpty { all }
+            }
+          }
+          DecoderMode.HW_PLUS -> all.sortedBy { if (it.softwareOnly) 1 else 0 }
         }
       }
 
     val renderersFactory =
-      DefaultRenderersFactory(this)
-        .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+      (if (ffmpegAvailable) {
+          NextRenderersFactory(this)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+        } else {
+          DefaultRenderersFactory(this)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
+        })
         .setMediaCodecSelector(codecSelector)
         .setEnableDecoderFallback(true)
 
-    // Faster start and quicker recovery after seeks, with enough buffer for network streams.
+    // Prioritize time thresholds over byte size so large or poorly-interleaved MP4s never hit a
+    // byte ceiling with only a few ms of audio buffered (which caused infinite BUFFERING stalls).
     val loadControl =
       DefaultLoadControl.Builder()
         .setBufferDurationsMs(
-          /* minBufferMs = */ 20_000,
-          /* maxBufferMs = */ 600_000,
-          // 4K / high-bitrate streams need a real cushion before starting, or they stall right away.
-          /* bufferForPlaybackMs = */ 1_000,
-          /* bufferForPlaybackAfterRebufferMs = */ 2_500,
+          /* minBufferMs = */ 15_000,
+          /* maxBufferMs = */ 60_000,
+          /* bufferForPlaybackMs = */ 500,
+          /* bufferForPlaybackAfterRebufferMs = */ 1_500,
         )
-        // Byte-bound instead of time-bound so far-interleaved audio is still reached.
-        .setTargetBufferBytes(96 * 1024 * 1024)
-        .setPrioritizeTimeOverSizeThresholds(false)
+        .setTargetBufferBytes(192 * 1024 * 1024)
+        .setPrioritizeTimeOverSizeThresholds(true)
         .build()
 
     val audioAttributes =
@@ -124,14 +272,13 @@ class PlaybackService : MediaSessionService() {
         .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
         .build()
 
-    // Network access like a desktop player: follow http<->https redirects, generous timeouts and a
-    // VLC-style user agent (some HLS/CDN hosts reject unknown agents).
     val httpFactory =
       DefaultHttpDataSource.Factory()
         .setAllowCrossProtocolRedirects(true)
         .setConnectTimeoutMs(15_000)
         .setReadTimeoutMs(20_000)
         .setUserAgent("VLC/3.0.20 LibVLC/3.0.20 (EncodalPlayer)")
+    val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
     val extractors =
       DefaultExtractorsFactory()
         .setConstantBitrateSeekingEnabled(true)
@@ -144,11 +291,12 @@ class PlaybackService : MediaSessionService() {
           DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS or
             DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
         )
+    val defaultMediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractors)
+    val ffmpegMediaSourceFactory =
+      if (ffmpegAvailable) FfmpegMediaSourceFactory(dataSourceFactory) else null
     val mediaSourceFactory =
-      DefaultMediaSourceFactory(DefaultDataSource.Factory(this, httpFactory), extractors)
+      EncodalMediaSourceFactory(defaultMediaSourceFactory, ffmpegMediaSourceFactory)
 
-    // Let adaptive streams (HLS/DASH) use the best quality the device can actually decode, and fall
-    // back to a lower rendition rather than failing when a codec profile is not supported.
     val trackSelector =
       DefaultTrackSelector(this).apply {
         setParameters(
@@ -166,18 +314,16 @@ class PlaybackService : MediaSessionService() {
         .setLoadControl(loadControl)
         .setAudioAttributes(audioAttributes, true)
         .setHandleAudioBecomingNoisy(true)
-        // Slow codec init / surface changes on some phones used to trip the default 2s timeouts.
         .setReleaseTimeoutMs(15_000)
         .setDetachSurfaceTimeoutMs(15_000)
         .build()
-        // Snap seeks to the nearest keyframe: scrubbing and double-tap seeks respond instantly.
         .also {
           it.setSeekParameters(SeekParameters.CLOSEST_SYNC)
           it.skipSilenceEnabled = startupSettings?.skipSilence == true
         }
 
     // If Android refuses audio focus when playback starts, the player silently stays paused.
-    // Play anyway (like VLC) by switching focus handling off for that session.
+    // Play anyway by switching focus handling off for that session.
     var startedPlaying = false
     player.addListener(
       object : Player.Listener {
@@ -204,7 +350,7 @@ class PlaybackService : MediaSessionService() {
           }
         }
 
-        override fun onMediaItemTransition(mediaItem: androidx.media3.common.MediaItem?, reason: Int) {
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
           startedPlaying = false
           PlaybackProgress.settled = false
         }
@@ -236,12 +382,17 @@ class PlaybackService : MediaSessionService() {
           initializedTimestampMs: Long,
           initializationDurationMs: Long,
         ) {
+          val isSoftware =
+            decoderName.startsWith("ffmpeg", ignoreCase = true) ||
+              decoderName.contains("libdav1d", ignoreCase = true) ||
+              decoderName.contains("c2.android", ignoreCase = true) ||
+              decoderName.contains("OMX.google", ignoreCase = true)
+          val activeMode = DecoderOverride.mode ?: decoderMode
           val badge =
-            if (decoderName.contains("c2.android", ignoreCase = true) ||
-                decoderName.contains("OMX.google", ignoreCase = true)) {
-              "SW"
-            } else {
-              "HW+"
+            when {
+              isSoftware -> "SW"
+              activeMode == DecoderMode.HW -> "HW"
+              else -> "HW+"
             }
           PlayerSessionBridge.updateVideoDecoder(badge)
         }

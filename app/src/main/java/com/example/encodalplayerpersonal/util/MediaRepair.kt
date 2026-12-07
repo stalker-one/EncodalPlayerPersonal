@@ -43,17 +43,24 @@ object MediaRepair {
       if (outFile.exists()) outFile.delete()
       muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
       val muxIndex = mutableListOf<Int>()
+      var maxSampleSize = 4 * 1024 * 1024
       for ((trackIndex, format) in wanted) {
+        val addedTrack = runCatching { muxer.addTrack(format) }.getOrNull() ?: continue
         val ex = MediaExtractor()
         ex.setDataSource(context, uri, null)
         ex.selectTrack(trackIndex)
         extractors += ex
-        muxIndex += muxer.addTrack(format)
+        muxIndex += addedTrack
+        if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+          maxSampleSize = maxOf(maxSampleSize, format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
+        }
       }
+      if (extractors.isEmpty()) return false
       muxer.start()
       // Common zero point so audio and video stay in sync while the clock starts at 0.
       val base = extractors.map { it.sampleTime }.filter { it >= 0 }.minOrNull() ?: 0L
-      val buffer = ByteBuffer.allocate(4 * 1024 * 1024)
+      val lastPts = LongArray(extractors.size) { -1L }
+      var buffer = ByteBuffer.allocateDirect(maxSampleSize)
       val info = MediaCodec.BufferInfo()
       var lastReport = 0L
       while (true) {
@@ -69,13 +76,26 @@ object MediaRepair {
         if (best < 0) break
         val ex = extractors[best]
         buffer.clear()
-        val size = ex.readSampleData(buffer, 0)
-        if (size < 0) {
+        val size =
+          try {
+            ex.readSampleData(buffer, 0)
+          } catch (_: IllegalArgumentException) {
+            buffer = ByteBuffer.allocateDirect(buffer.capacity() * 2)
+            ex.readSampleData(buffer, 0)
+          }
+        if (size <= 0) {
           ex.advance()
           continue
         }
-        info.set(0, size, (bestTime - base).coerceAtLeast(0L),
-          if (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+        val rawPts = (bestTime - base).coerceAtLeast(0L)
+        val pts = if (lastPts[best] >= 0L && rawPts <= lastPts[best]) lastPts[best] + 1L else rawPts
+        lastPts[best] = pts
+        info.set(
+          0,
+          size,
+          pts,
+          if (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0,
+        )
         muxer.writeSampleData(muxIndex[best], buffer, info)
         ex.advance()
         if (durationUs > 0 && bestTime - lastReport > 500_000L) {

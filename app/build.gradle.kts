@@ -125,6 +125,7 @@ dependencies {
   implementation(libs.zxing.core)
   implementation(libs.androidx.media3.ui.compose)
   implementation(libs.androidx.media3.common)
+  implementation(libs.nextlib.media3ext)
   implementation(libs.kotlinx.serialization.json)
   // implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)

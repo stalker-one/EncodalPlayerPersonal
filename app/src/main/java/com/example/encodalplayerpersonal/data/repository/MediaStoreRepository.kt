@@ -115,7 +115,10 @@ open class MediaStoreRepository(
       val videos = queryVideoFiles()
       val audio = queryAudioFiles()
       val images = queryImageFiles()
-      categorizeIntoFolders(videos + audio + images)
+      val knownIds =
+        (videos.asSequence() + audio.asSequence() + images.asSequence()).map { it.id }.toHashSet()
+      val extra = queryOtherMediaFiles(knownIds)
+      categorizeIntoFolders(videos + audio + images + extra)
     }
 
   open fun observeCategorizedMediaFolders(): Flow<List<DeviceMediaFolder>> =
@@ -481,6 +484,124 @@ open class MediaStoreRepository(
     return results
   }
 
+  /**
+   * Discovers non-standard containers (.rmvb, .flv, .vob, .wmv, .avi, .ac3, .dts, .opus, etc.)
+   * that older MediaStore scanners leave under MediaStore.Files rather than Video/Audio.
+   */
+  internal fun queryOtherMediaFiles(knownIds: Set<Long>): List<DeviceMediaFile> {
+    val resolver = contentResolver ?: return emptyList()
+    val collection = MediaStore.Files.getContentUri("external")
+    val projection = buildList {
+      add(MediaStore.Files.FileColumns._ID)
+      add(MediaStore.MediaColumns.DISPLAY_NAME)
+      add(MediaStore.MediaColumns.TITLE)
+      add(MediaStore.MediaColumns.SIZE)
+      add(MediaStore.MediaColumns.MIME_TYPE)
+      add(MediaStore.MediaColumns.DATE_ADDED)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        add(MediaStore.MediaColumns.BUCKET_ID)
+        add(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+        add(MediaStore.MediaColumns.RELATIVE_PATH)
+      } else {
+        @Suppress("DEPRECATION") add(MediaStore.MediaColumns.DATA)
+      }
+    }.toTypedArray()
+
+    val sortOrder = "${MediaStore.MediaColumns.DATE_ADDED} DESC"
+    val results = mutableListOf<DeviceMediaFile>()
+    try {
+      resolver.query(collection, projection, null, null, sortOrder)?.use { cursor ->
+        val idCol = cursor.getColumnIndex(MediaStore.Files.FileColumns._ID)
+        val nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+        val titleCol = cursor.getColumnIndex(MediaStore.MediaColumns.TITLE)
+        val sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+        val mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+        val dateCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED)
+        val bucketIdCol =
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            cursor.getColumnIndex(MediaStore.MediaColumns.BUCKET_ID)
+          } else {
+            -1
+          }
+        val bucketNameCol =
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            cursor.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+          } else {
+            -1
+          }
+        val relPathCol =
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+          } else {
+            -1
+          }
+        @Suppress("DEPRECATION")
+        val dataCol =
+          if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+          } else {
+            -1
+          }
+
+        if (idCol < 0) return@use
+        while (cursor.moveToNext()) {
+          val id = cursor.getLong(idCol)
+          if (id in knownIds) continue
+          val displayName = cursor.safeString(nameCol)
+          if (displayName.isBlank()) continue
+          val lowerName = displayName.lowercase()
+          val mimeType = cursor.safeString(mimeCol)
+          val isExtraVideo =
+            EXTRA_VIDEO_EXTENSIONS.any { lowerName.endsWith(it) } ||
+              mimeType.startsWith("video/", ignoreCase = true)
+          val isExtraAudio =
+            !isExtraVideo &&
+              (EXTRA_AUDIO_EXTENSIONS.any { lowerName.endsWith(it) } ||
+                mimeType.startsWith("audio/", ignoreCase = true))
+          if (!isExtraVideo && !isExtraAudio) continue
+
+          val sizeBytes = cursor.safeLong(sizeCol).coerceAtLeast(0L)
+          if (sizeBytes <= 0L) continue
+          val rawTitle = cursor.safeString(titleCol)
+          val title = rawTitle.ifBlank { displayName.substringBeforeLast('.').ifBlank { displayName } }
+          val dateAdded = cursor.safeLong(dateCol).coerceAtLeast(0L)
+          val relPath = cursor.safeString(relPathCol)
+          val legacyPath = cursor.safeString(dataCol)
+          val rawBucketName = cursor.safeString(bucketNameCol)
+          val folderName =
+            resolveFolderName(
+              bucketDisplayName = rawBucketName,
+              relativePath = relPath,
+              legacyFilePath = legacyPath,
+              fallback = if (isExtraAudio) "Music" else "Downloads",
+            )
+          val bucketId = cursor.safeString(bucketIdCol).ifBlank { folderName.lowercase() }
+
+          results +=
+            DeviceMediaFile(
+              id = id,
+              contentUri = ContentUris.withAppendedId(collection, id).toString(),
+              title = title,
+              displayName = displayName,
+              mimeType =
+                mimeType.ifBlank { if (isExtraAudio) "audio/*" else "video/*" },
+              durationMs = 0L,
+              sizeBytes = sizeBytes,
+              width = 0,
+              height = 0,
+              dateAddedSeconds = dateAdded,
+              bucketId = bucketId,
+              folderName = folderName,
+              relativePath = relPath,
+              type = if (isExtraAudio) MediaStoreItemType.AUDIO else MediaStoreItemType.VIDEO,
+            )
+        }
+      }
+    } catch (_: SecurityException) {
+    } catch (_: Exception) {}
+    return results
+  }
+
   private fun android.database.Cursor.safeString(colIndex: Int): String {
     if (colIndex < 0 || isNull(colIndex)) return ""
     return getString(colIndex)?.trim().orEmpty()
@@ -497,6 +618,53 @@ open class MediaStoreRepository(
   }
 
   companion object {
+    private val EXTRA_VIDEO_EXTENSIONS =
+      listOf(
+        ".mkv",
+        ".avi",
+        ".wmv",
+        ".asf",
+        ".rm",
+        ".rmvb",
+        ".vob",
+        ".mpg",
+        ".mpeg",
+        ".m2ts",
+        ".mts",
+        ".ts",
+        ".flv",
+        ".f4v",
+        ".divx",
+        ".ogv",
+        ".webm",
+        ".mov",
+        ".m4v",
+        ".3gp",
+        ".3g2",
+        ".mxf",
+      )
+
+    private val EXTRA_AUDIO_EXTENSIONS =
+      listOf(
+        ".ac3",
+        ".eac3",
+        ".dts",
+        ".wma",
+        ".alac",
+        ".flac",
+        ".opus",
+        ".ogg",
+        ".oga",
+        ".amr",
+        ".mka",
+        ".aiff",
+        ".m4b",
+        ".aac",
+        ".m4a",
+        ".wav",
+        ".mp3",
+      )
+
     fun resolveFolderName(
       bucketDisplayName: String,
       relativePath: String,

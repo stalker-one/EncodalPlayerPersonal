@@ -132,11 +132,22 @@ class PlayerViewModel(
   private var progressJob: Job? = null
   private var sleepTimerJob: Job? = null
   private var statusToastJob: Job? = null
+  private var bufferingWatchdogJob: Job? = null
+
+  private val ffmpegDemuxFallbackTried = mutableSetOf<String>()
+  private val swFallbackTried = mutableSetOf<String>()
+  private val videoOnlyTried = mutableSetOf<String>()
 
   private val playerListener =
     object : Player.Listener {
       override fun onIsPlayingChanged(isPlaying: Boolean) {
-        _uiState.update { it.copy(isPlaying = isPlaying, stalled = if (isPlaying) false else it.stalled) }
+        if (isPlaying) bufferingWatchdogJob?.cancel()
+        _uiState.update {
+          it.copy(
+            isPlaying = isPlaying,
+            stalled = if (isPlaying) false else it.stalled,
+          )
+        }
         if (!isPlaying) persistCurrentProgress()
       }
 
@@ -146,6 +157,11 @@ class PlayerViewModel(
             isBuffering = playbackState == Player.STATE_BUFFERING,
             durationMs = controller?.duration?.coerceAtLeast(0L) ?: it.durationMs,
           )
+        }
+        if (playbackState == Player.STATE_BUFFERING && controller?.playWhenReady == true) {
+          scheduleBufferingWatchdog()
+        } else {
+          bufferingWatchdogJob?.cancel()
         }
         if (playbackState == Player.STATE_ENDED) {
           persistCurrentProgress(resetToStart = true)
@@ -157,17 +173,45 @@ class PlayerViewModel(
         }
       }
 
+      override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+        if (playWhenReady && controller?.playbackState == Player.STATE_BUFFERING) {
+          scheduleBufferingWatchdog()
+        } else if (!playWhenReady) {
+          bufferingWatchdogJob?.cancel()
+        }
+      }
+
       override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        bufferingWatchdogJob?.cancel()
         val idx = controller?.currentMediaItemIndex ?: 0
         val queue = _uiState.value.queue
         val entry = queue.getOrNull(idx)
-        _uiState.update {
-          it.copy(
-            currentIndex = idx,
-            currentEntry = entry ?: it.currentEntry,
-            durationMs = controller?.duration?.coerceAtLeast(0L) ?: 0L,
-            errorMessage = null,
-          )
+        // Never carry a video-only mute from a prior item into the newly selected media.
+        if (reason != Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) {
+          enableAudioTrack()
+          _uiState.update {
+            it.copy(
+              currentIndex = idx,
+              currentEntry = entry ?: it.currentEntry,
+              durationMs = controller?.duration?.coerceAtLeast(0L) ?: 0L,
+              errorMessage = null,
+              stalled = false,
+              audioBlocked = false,
+              stallInfo = "",
+            )
+          }
+        } else {
+          _uiState.update {
+            it.copy(
+              currentIndex = idx,
+              currentEntry = entry ?: it.currentEntry,
+              durationMs = controller?.duration?.coerceAtLeast(0L) ?: 0L,
+              errorMessage = null,
+            )
+          }
+        }
+        if (controller?.playbackState == Player.STATE_BUFFERING && controller?.playWhenReady == true) {
+          scheduleBufferingWatchdog()
         }
         if (_uiState.value.sleepAtEndOfMedia && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
           controller?.pause()
@@ -204,7 +248,9 @@ class PlayerViewModel(
       }
 
       override fun onPlayerError(error: PlaybackException) {
+        bufferingWatchdogJob?.cancel()
         if (retryTimeoutOnce(error)) return
+        if (retryWithFfmpegSource(error)) return
         if (retryWithSoftwareDecoder(error)) return
         if (retryWithOtherFormat(error)) return
         _uiState.update {
@@ -317,6 +363,121 @@ class PlayerViewModel(
       }
   }
 
+  private fun enableAudioTrack() {
+    val mc = controller ?: return
+    if (mc.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_AUDIO)) {
+      mc.trackSelectionParameters =
+        mc.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false).build()
+    }
+  }
+
+  private fun isAdaptiveStreamItem(item: MediaItem): Boolean {
+    val uriStr = item.localConfiguration?.uri?.toString()?.lowercase().orEmpty()
+    val mime = item.localConfiguration?.mimeType?.lowercase().orEmpty()
+    return uriStr.startsWith("rtsp://") ||
+      uriStr.contains(".m3u8") ||
+      uriStr.contains(".mpd") ||
+      uriStr.contains(".ism") ||
+      mime.contains("mpegurl") ||
+      mime.contains("dash+xml") ||
+      mime.contains("ms-sstr")
+  }
+
+  /**
+   * Watches any buffering state across initial load, Next/Prev skips, queue picks, and seeks.
+   * Escalates cleanly: FFmpeg demuxer + FFmpeg audio -> SW video + FFmpeg audio -> video-only.
+   */
+  private fun scheduleBufferingWatchdog() {
+    bufferingWatchdogJob?.cancel()
+    bufferingWatchdogJob =
+      viewModelScope.launch {
+        val mcStart = controller ?: return@launch
+        val startItem = mcStart.currentMediaItem ?: return@launch
+        val itemId = startItem.mediaId.ifBlank { startItem.localConfiguration?.uri?.toString().orEmpty() }
+        val isHttp =
+          startItem.localConfiguration?.uri?.scheme?.let {
+            it.equals("http", true) || it.equals("https", true) || it.equals("rtsp", true)
+          } == true
+        var lastPos = mcStart.currentPosition.coerceAtLeast(0L)
+        val initialWaitMs = if (isHttp) 5500L else 3200L
+
+        while (true) {
+          delay(initialWaitMs)
+          val mc = controller ?: return@launch
+          val curItem = mc.currentMediaItem ?: return@launch
+          val curId = curItem.mediaId.ifBlank { curItem.localConfiguration?.uri?.toString().orEmpty() }
+          if (curId != itemId) return@launch
+          if (_uiState.value.repairing || _uiState.value.errorMessage != null) return@launch
+          if (!mc.playWhenReady || mc.playbackState != Player.STATE_BUFFERING || mc.isPlaying) {
+            return@launch
+          }
+          val curPos = mc.currentPosition.coerceAtLeast(0L)
+          if (kotlin.math.abs(curPos - lastPos) > 450L) {
+            lastPos = curPos
+            continue
+          }
+
+          val idx = mc.currentMediaItemIndex
+          // Step 1: Switch non-adaptive files to FFmpeg libavformat demuxer + FFmpeg audio.
+          if (
+            !isAdaptiveStreamItem(curItem) &&
+              curItem.localConfiguration?.customCacheKey != com.example.encodalplayerpersonal.player.FFMPEG_SOURCE_KEY &&
+              ffmpegDemuxFallbackTried.add(itemId)
+          ) {
+            com.example.encodalplayerpersonal.player.AudioDecoderOverride.softwareFirst = true
+            enableAudioTrack()
+            mc.replaceMediaItem(
+              idx,
+              curItem.buildUpon()
+                .setCustomCacheKey(com.example.encodalplayerpersonal.player.FFMPEG_SOURCE_KEY)
+                .build(),
+            )
+            mc.prepare()
+            mc.seekTo(idx, curPos)
+            mc.play()
+            showToast("Switching to FFmpeg playback")
+            return@launch
+          }
+
+          // Step 2: Try software video + FFmpeg audio at the same spot.
+          if (swFallbackTried.add(itemId)) {
+            com.example.encodalplayerpersonal.player.AudioDecoderOverride.softwareFirst = true
+            com.example.encodalplayerpersonal.player.DecoderOverride.mode =
+              com.example.encodalplayerpersonal.data.local.DecoderMode.SW
+            enableAudioTrack()
+            mc.stop()
+            mc.prepare()
+            mc.seekTo(idx, curPos)
+            mc.play()
+            showToast("Switching to SW decoder")
+            return@launch
+          }
+
+          // Step 3: Last resort — report stall diagnostic & try video-only so picture plays.
+          val state =
+            when (mc.playbackState) {
+              Player.STATE_IDLE -> "IDLE"
+              Player.STATE_BUFFERING -> "BUFFERING"
+              Player.STATE_READY -> "READY"
+              else -> "ENDED"
+            }
+          _uiState.update {
+            it.copy(
+              stalled = true,
+              stallInfo =
+                "state=$state playWhenReady=${mc.playWhenReady} suppression=${mc.playbackSuppressionReason} " +
+                  "loading=${mc.isLoading} buffered=${mc.bufferedPosition} dur=${mc.duration} " +
+                  "audioDec=${PlayerSessionBridge.audioDecoderName.value.ifBlank { "none" }}",
+            )
+          }
+          if (videoOnlyTried.add(itemId)) {
+            startVideoOnly()
+          }
+          return@launch
+        }
+      }
+  }
+
   fun loadPlayback(
     mediaId: Long,
     directUri: String?,
@@ -324,6 +485,7 @@ class PlayerViewModel(
     playlistId: Long,
   ) {
     val generation = ++loadGeneration
+    bufferingWatchdogJob?.cancel()
     viewModelScope.launch {
       val settings = preferences.settingsFlow.first()
       val targetEntry =
@@ -347,8 +509,6 @@ class PlayerViewModel(
           0L
         }
 
-      // Step 1: show the target and start playing right away with a single-item queue. Building
-      // the full queue touches the whole library table, which used to delay the first frame.
       _uiState.update {
         it.copy(
           queue = listOf(targetEntry),
@@ -357,6 +517,10 @@ class PlayerViewModel(
           aspectMode = settings.defaultAspectMode,
           playbackSpeed = settings.defaultPlaybackSpeed,
           errorMessage = null,
+          stalled = false,
+          audioBlocked = false,
+          stallInfo = "",
+          repairing = false,
           showControls = true,
           abLoopStartMs = null,
           abLoopEndMs = null,
@@ -365,10 +529,15 @@ class PlayerViewModel(
       _position.value = PlaybackPosition(resumePos, targetEntry.durationMs.coerceAtLeast(0L), 0L)
 
       val startPlayback: (MediaController) -> Unit = { mc ->
+        com.example.encodalplayerpersonal.player.DecoderOverride.mode = null
+        com.example.encodalplayerpersonal.player.AudioDecoderOverride.softwareFirst =
+          settings.decoderMode != com.example.encodalplayerpersonal.data.local.DecoderMode.HW
+        enableAudioTrack()
         mc.setMediaItems(listOf(buildMediaItem(targetEntry)), 0, resumePos)
         mc.setPlaybackSpeed(settings.defaultPlaybackSpeed)
         mc.prepare()
         mc.play()
+        scheduleBufferingWatchdog()
         if (resumePos > 0L) {
           showToast("Resumed from ${com.example.encodalplayerpersonal.util.formatDuration(resumePos)}")
         }
@@ -380,58 +549,6 @@ class PlayerViewModel(
       } else {
         pendingLoadRequest = { controller?.let(startPlayback) }
         ensureControllerConnected()
-      }
-
-      // Safety net + stall detection: kick playback if it never started; if it still does not
-      // move, offer the repair / decoder options instead of leaving the user on a frozen frame.
-      viewModelScope.launch {
-        kotlinx.coroutines.delay(2500)
-        var mc = controller ?: return@launch
-        if (generation != loadGeneration) return@launch
-        if (_uiState.value.errorMessage == null && !mc.playWhenReady &&
-            mc.currentPosition <= resumePos + 500L) {
-          if (mc.playbackState == Player.STATE_IDLE) mc.prepare()
-          mc.play()
-        }
-        kotlinx.coroutines.delay(1500)
-        mc = controller ?: return@launch
-        // Signature of a file whose audio is stored far from its video: everything the loader
-        // wanted is buffered, yet the player waits forever for audio. Repairing fixes it for good.
-        if (generation == loadGeneration && _uiState.value.errorMessage == null &&
-            !_uiState.value.repairing && !mc.isPlaying &&
-            mc.playbackState == Player.STATE_BUFFERING && !mc.isLoading &&
-            mc.currentPosition <= resumePos + 1000L) {
-          val id = mc.currentMediaItem?.mediaId.orEmpty()
-          if (autoRepaired.add(id)) {
-            startVideoOnly(generation)
-            return@launch
-          }
-        }
-        kotlinx.coroutines.delay(3000)
-        mc = controller ?: return@launch
-        if (generation == loadGeneration && _uiState.value.errorMessage == null &&
-            !_uiState.value.repairing && !mc.isPlaying &&
-            mc.currentPosition <= resumePos + 1000L) {
-          val state =
-            when (mc.playbackState) {
-              Player.STATE_IDLE -> "IDLE"
-              Player.STATE_BUFFERING -> "BUFFERING"
-              Player.STATE_READY -> "READY"
-              else -> "ENDED"
-            }
-          _uiState.update {
-            it.copy(
-              stalled = true,
-              stallInfo =
-                "state=$state playWhenReady=${mc.playWhenReady} suppression=${mc.playbackSuppressionReason} " +
-                  "loading=${mc.isLoading} buffered=${mc.bufferedPosition} dur=${mc.duration} " +
-                  "audioDec=${com.example.encodalplayerpersonal.player.PlayerSessionBridge.audioDecoderName.value.ifBlank { "none" }}",
-            )
-          }
-          // Fix it automatically once per file; the card stays available for a second try.
-          val id = mc.currentMediaItem?.mediaId.orEmpty()
-          if (autoRepaired.add(id)) startVideoOnly(generation)
-        }
       }
 
       // Step 2: build the real queue in the background, then splice the siblings in around the
@@ -480,9 +597,47 @@ class PlayerViewModel(
   /** How many alternative stream formats (HLS, DASH, SmoothStreaming) were tried per media id. */
   private val formatRetries = mutableMapOf<String, Int>()
 
+  private fun retryWithFfmpegSource(error: PlaybackException): Boolean {
+    val mc = controller ?: return false
+    val item = mc.currentMediaItem ?: return false
+    if (isAdaptiveStreamItem(item)) return false
+    if (item.localConfiguration?.customCacheKey == com.example.encodalplayerpersonal.player.FFMPEG_SOURCE_KEY) {
+      return false
+    }
+    val recoverable =
+      error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+        error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+        error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+        error.errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ||
+        error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+        error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+        error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+        error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+    if (!recoverable) return false
+    val key = item.mediaId.ifBlank { item.localConfiguration?.uri?.toString().orEmpty() }
+    if (!ffmpegDemuxFallbackTried.add(key)) return false
+
+    com.example.encodalplayerpersonal.player.AudioDecoderOverride.softwareFirst = true
+    enableAudioTrack()
+    val index = mc.currentMediaItemIndex
+    val position = mc.currentPosition.coerceAtLeast(0L)
+    _uiState.update { it.copy(errorMessage = null, stalled = false, audioBlocked = false) }
+    mc.replaceMediaItem(
+      index,
+      item.buildUpon()
+        .setCustomCacheKey(com.example.encodalplayerpersonal.player.FFMPEG_SOURCE_KEY)
+        .build(),
+    )
+    mc.prepare()
+    mc.seekTo(index, position)
+    mc.play()
+    showToast("Retrying with FFmpeg engine")
+    return true
+  }
+
   /**
    * A network URL with no recognisable extension (e.g. /live/stream?id=7) may be HLS, DASH or
-   * SmoothStreaming rather than a plain file. Like VLC, try each in turn before giving up.
+   * SmoothStreaming rather than a plain file. Try each in turn before giving up.
    */
   private fun retryWithOtherFormat(error: PlaybackException): Boolean {
     val mc = controller ?: return false
@@ -500,15 +655,15 @@ class PlayerViewModel(
     if (tried >= candidates.size) return false
     formatRetries[item.mediaId] = tried + 1
     val index = mc.currentMediaItemIndex
-    val position = mc.currentPosition
-    mc.replaceMediaItem(index, item.buildUpon().setMimeType(candidates[tried]).build())
+    val position = mc.currentPosition.coerceAtLeast(0L)
+    mc.replaceMediaItem(index, item.buildUpon().setMimeType(candidates[tried]).setCustomCacheKey(null).build())
     mc.prepare()
     mc.seekTo(index, position)
     mc.play()
     return true
   }
 
-  /** Re-muxes the current file into a clean interleaved MP4 and plays that copy from the same spot. */
+  /** Re-muxes the current file into a clean interleaved MP4 and plays that copy with FFmpeg. */
   fun repairAndPlay() {
     val mc = controller ?: return
     val item = mc.currentMediaItem ?: return
@@ -518,7 +673,8 @@ class PlayerViewModel(
       return
     }
     val index = mc.currentMediaItemIndex
-    val position = mc.currentPosition
+    val position = mc.currentPosition.coerceAtLeast(0L)
+    bufferingWatchdogJob?.cancel()
     _uiState.update { it.copy(repairing = true, repairProgress = 0f, stalled = false, errorMessage = null) }
     mc.pause()
     viewModelScope.launch {
@@ -536,23 +692,26 @@ class PlayerViewModel(
         return@launch
       }
       val c = controller ?: return@launch
-      c.trackSelectionParameters =
-        c.trackSelectionParameters.buildUpon()
-          .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_AUDIO, false)
-          .build()
-      c.replaceMediaItem(index, item.buildUpon().setUri(Uri.fromFile(out)).build())
+      com.example.encodalplayerpersonal.player.AudioDecoderOverride.softwareFirst = true
+      enableAudioTrack()
+      c.replaceMediaItem(
+        index,
+        item.buildUpon()
+          .setUri(Uri.fromFile(out))
+          .setCustomCacheKey(com.example.encodalplayerpersonal.player.FFMPEG_SOURCE_KEY)
+          .build(),
+      )
       c.prepare()
       c.seekTo(index, position)
       c.play()
-      _uiState.update { it.copy(audioBlocked = false) }
-      // If the repaired copy does not start either, go back to the original, picture only.
-      kotlinx.coroutines.delay(6000)
+      _uiState.update { it.copy(audioBlocked = false, stalled = false) }
+      delay(6000)
       val c2 = controller ?: return@launch
       if (!c2.isPlaying && c2.currentPosition <= position + 1000L && !_uiState.value.repairing) {
         c2.replaceMediaItem(index, item)
         c2.trackSelectionParameters =
           c2.trackSelectionParameters.buildUpon()
-            .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_AUDIO, true)
+            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
             .build()
         c2.prepare()
         c2.seekTo(index, position)
@@ -570,26 +729,22 @@ class PlayerViewModel(
     runCatching { com.example.encodalplayerpersonal.util.RepairCache.clear(application) }
   }
 
-  private val autoRepaired = mutableSetOf<String>()
-
   /** Video must always play: if audio can't start, play the picture without it and offer a fix. */
-  private fun startVideoOnly(generation: Int) {
+  private fun startVideoOnly() {
+    val gen = loadGeneration
     viewModelScope.launch {
       val mc = controller ?: return@launch
       mc.trackSelectionParameters =
         mc.trackSelectionParameters.buildUpon()
-          .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_AUDIO, true)
+          .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true)
           .build()
       mc.play()
-      kotlinx.coroutines.delay(3000)
-      if (generation != loadGeneration) return@launch
+      delay(3000)
+      if (gen != loadGeneration) return@launch
       if (mc.isPlaying) {
         _uiState.update { it.copy(stalled = false, audioBlocked = true) }
       } else {
-        mc.trackSelectionParameters =
-          mc.trackSelectionParameters.buildUpon()
-            .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_AUDIO, false)
-            .build()
+        enableAudioTrack()
       }
     }
   }
@@ -603,7 +758,7 @@ class PlayerViewModel(
     val item = mc.currentMediaItem ?: return false
     if (!timeoutRetries.add(item.mediaId)) return false
     val index = mc.currentMediaItemIndex
-    val position = mc.currentPosition
+    val position = mc.currentPosition.coerceAtLeast(0L)
     mc.prepare()
     mc.seekTo(index, position)
     mc.play()
@@ -613,21 +768,33 @@ class PlayerViewModel(
   /** Lets the user pick HW / HW+ / SW decoding while a video is open; restarts at the same spot. */
   fun switchDecoder(mode: com.example.encodalplayerpersonal.data.local.DecoderMode) {
     com.example.encodalplayerpersonal.player.DecoderOverride.mode = mode
+    com.example.encodalplayerpersonal.player.AudioDecoderOverride.softwareFirst =
+      (mode != com.example.encodalplayerpersonal.data.local.DecoderMode.HW)
     viewModelScope.launch { preferences.setDecoderMode(mode) }
     val mc = controller ?: return
     val index = mc.currentMediaItemIndex
-    val position = mc.currentPosition
-    _uiState.update { it.copy(errorMessage = null) }
+    val position = mc.currentPosition.coerceAtLeast(0L)
+    bufferingWatchdogJob?.cancel()
+    enableAudioTrack()
+    _uiState.update {
+      it.copy(
+        errorMessage = null,
+        stalled = false,
+        audioBlocked = false,
+        stallInfo = "",
+      )
+    }
     mc.stop()
     mc.prepare()
     mc.seekTo(index, position)
     mc.play()
+    scheduleBufferingWatchdog()
     showToast("Decoder: ${mode.label}")
   }
 
   private val decoderRetries = mutableSetOf<String>()
 
-  /** A phone decoder that rejects a file (odd profile/level) often plays fine in software. */
+  /** A phone decoder that rejects a file (odd profile/level) often plays fine in software/FFmpeg. */
   private fun retryWithSoftwareDecoder(error: PlaybackException): Boolean {
     val mc = controller ?: return false
     val item = mc.currentMediaItem ?: return false
@@ -640,9 +807,14 @@ class PlayerViewModel(
         error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
         error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT
     if (!decoderProblem || !decoderRetries.add(item.mediaId)) return false
-    com.example.encodalplayerpersonal.player.DecoderOverride.mode = com.example.encodalplayerpersonal.data.local.DecoderMode.SW
+    com.example.encodalplayerpersonal.player.DecoderOverride.mode =
+      com.example.encodalplayerpersonal.data.local.DecoderMode.SW
+    com.example.encodalplayerpersonal.player.AudioDecoderOverride.softwareFirst = true
+    enableAudioTrack()
     val index = mc.currentMediaItemIndex
-    val position = mc.currentPosition
+    val position = mc.currentPosition.coerceAtLeast(0L)
+    _uiState.update { it.copy(errorMessage = null, stalled = false, audioBlocked = false) }
+    mc.stop()
     mc.prepare()
     mc.seekTo(index, position)
     mc.play()
@@ -673,7 +845,28 @@ class PlayerViewModel(
       else -> error.localizedMessage ?: "Unable to play this media stream or file"
     }
 
-  private fun buildMediaItem(entry: MediaEntryEntity): MediaItem {
+  private fun isFfmpegPreferredMime(mimeType: String): Boolean {
+    val mime = mimeType.lowercase()
+    return mime == "video/x-msvideo" ||
+      mime == "video/avi" ||
+      mime == "video/msvideo" ||
+      mime == "video/x-ms-wmv" ||
+      mime == "video/x-ms-asf" ||
+      mime == "application/vnd.ms-asf" ||
+      mime == "application/vnd.rn-realmedia" ||
+      mime == "application/vnd.rn-realmedia-vbr" ||
+      mime == "video/mpeg" ||
+      mime == "video/mp2p" ||
+      mime == "video/x-flv" ||
+      mime == "video/divx" ||
+      mime == "audio/x-ms-wma" ||
+      mime == "audio/ac3" ||
+      mime == "audio/eac3" ||
+      mime == "audio/vnd.dts" ||
+      mime == "audio/vnd.dts.hd"
+  }
+
+  private fun buildMediaItem(entry: MediaEntryEntity, forceFfmpegSource: Boolean = false): MediaItem {
     val builder =
       MediaItem.Builder()
         .setMediaId(entry.id.toString())
@@ -684,6 +877,9 @@ class PlayerViewModel(
             .setAlbumTitle(entry.folderName)
             .build()
         )
+    if (forceFfmpegSource || (!entry.isStream && isFfmpegPreferredMime(entry.mimeType))) {
+      builder.setCustomCacheKey(com.example.encodalplayerpersonal.player.FFMPEG_SOURCE_KEY)
+    }
     // Only force a MIME type when it is certain (HLS/DASH/audio). A guessed "video/mp4" for a
     // network URL would stop HLS streams without a .m3u8 extension from being detected.
     val guessedStream = entry.isStream && entry.mimeType == "video/mp4"
@@ -1040,9 +1236,24 @@ class PlayerViewModel(
 
   fun retryCurrentMedia() {
     val mc = controller ?: return
-    _uiState.update { it.copy(errorMessage = null) }
+    val key =
+      mc.currentMediaItem?.let {
+        it.mediaId.ifBlank { it.localConfiguration?.uri?.toString().orEmpty() }
+      }.orEmpty()
+    if (key.isNotBlank()) {
+      ffmpegDemuxFallbackTried.remove(key)
+      swFallbackTried.remove(key)
+      videoOnlyTried.remove(key)
+      decoderRetries.remove(key)
+      timeoutRetries.remove(key)
+    }
+    enableAudioTrack()
+    _uiState.update {
+      it.copy(errorMessage = null, stalled = false, audioBlocked = false, stallInfo = "")
+    }
     mc.prepare()
     mc.play()
+    scheduleBufferingWatchdog()
   }
 
   fun showToast(text: String) {
@@ -1071,6 +1282,7 @@ class PlayerViewModel(
   }
 
   override fun onCleared() {
+    bufferingWatchdogJob?.cancel()
     progressJob?.cancel()
     sleepTimerJob?.cancel()
     statusToastJob?.cancel()

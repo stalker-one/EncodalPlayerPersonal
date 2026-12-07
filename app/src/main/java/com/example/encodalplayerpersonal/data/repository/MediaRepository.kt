@@ -265,13 +265,7 @@ class MediaRepository(
     val isAudio =
       !isImage &&
         (mimeType.startsWith("audio/") ||
-          displayName.endsWith(".mp3", true) ||
-          displayName.endsWith(".flac", true) ||
-          displayName.endsWith(".aac", true) ||
-          displayName.endsWith(".m4a", true) ||
-          displayName.endsWith(".ogg", true) ||
-          displayName.endsWith(".wav", true) ||
-          displayName.endsWith(".opus", true))
+          AUDIO_EXTENSIONS.any { displayName.endsWith(it, ignoreCase = true) })
 
     var durationMs = 0L
     var width = 0
@@ -428,7 +422,31 @@ class MediaRepository(
     private val IMAGE_EXTENSIONS =
       listOf(".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif", ".bmp")
 
-    private val SUPPORTED_MEDIA_EXTENSIONS =
+    private val AUDIO_EXTENSIONS =
+      listOf(
+        ".mp3",
+        ".m4a",
+        ".m4b",
+        ".aac",
+        ".flac",
+        ".alac",
+        ".wav",
+        ".aiff",
+        ".ogg",
+        ".oga",
+        ".opus",
+        ".wma",
+        ".ac3",
+        ".eac3",
+        ".dts",
+        ".amr",
+        ".mka",
+        ".wv",
+        ".ape",
+        ".tta",
+      )
+
+    private val VIDEO_EXTENSIONS =
       listOf(
         ".mp4",
         ".mkv",
@@ -437,18 +455,24 @@ class MediaRepository(
         ".mov",
         ".m4v",
         ".3gp",
+        ".3g2",
         ".ts",
         ".mts",
         ".m2ts",
         ".flv",
+        ".f4v",
         ".wmv",
-        ".mp3",
-        ".m4a",
-        ".aac",
-        ".flac",
-        ".wav",
-        ".ogg",
-        ".opus",
-      ) + IMAGE_EXTENSIONS
+        ".asf",
+        ".rm",
+        ".rmvb",
+        ".vob",
+        ".mpg",
+        ".mpeg",
+        ".divx",
+        ".ogv",
+        ".mxf",
+      )
+
+    private val SUPPORTED_MEDIA_EXTENSIONS = VIDEO_EXTENSIONS + AUDIO_EXTENSIONS + IMAGE_EXTENSIONS
   }
 }
