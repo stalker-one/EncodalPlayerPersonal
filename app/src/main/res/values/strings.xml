@@ -1,0 +1,33 @@
+<resources>
+    <string name="app_name">Encodal Player</string>
+    <string name="nav_library">Local</string>
+    <string name="nav_playlists">Music</string>
+    <string name="nav_transfer">Transfer</string>
+    <string name="nav_me">Me</string>
+    <string name="nav_streams">Streams</string>
+    <string name="nav_settings">Me</string>
+    <string name="action_pick_videos">Media &amp; Photos</string>
+    <string name="action_open_files">Open Files</string>
+    <string name="action_open_folder">Open Folder</string>
+    <string name="action_add_stream">Stream URL</string>
+    <string name="action_resume_last">Resume</string>
+    <string name="action_load_samples">Sample Streams</string>
+    <string name="empty_library_title">Your Cinema Library Awaits</string>
+    <string name="empty_library_subtitle">Tap Media &amp; Photos to pick videos and images across your device without storage permissions, link a folder to auto-scan, or stream any URL.</string>
+    <string name="player_locked_hint">Screen Locked • Tap to Unlock</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_play_pause">Play or pause</string>
+    <string name="cd_previous">Previous media</string>
+    <string name="cd_next">Next media</string>
+    <string name="cd_rewind">Rewind</string>
+    <string name="cd_forward">Fast forward</string>
+    <string name="cd_lock_screen">Lock player screen</string>
+    <string name="cd_unlock_screen">Unlock player screen</string>
+    <string name="cd_rotate_screen">Rotate screen orientation</string>
+    <string name="cd_aspect_ratio">Cycle aspect ratio</string>
+    <string name="cd_subtitles">Subtitles and captions</string>
+    <string name="cd_audio_tracks">Audio tracks</string>
+    <string name="cd_equalizer">Audio equalizer</string>
+    <string name="cd_pip">Picture in Picture</string>
+    <string name="cd_favorite">Toggle favorite</string>
+</resources>
