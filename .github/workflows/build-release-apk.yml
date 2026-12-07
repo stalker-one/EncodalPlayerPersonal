@@ -88,8 +88,23 @@ jobs:
             fi
           fi
 
-      - name: Build Encodal Player APK
-        run: gradle assembleDebug --no-daemon -PappVersionCode=${{ github.run_number }}
+      - name: Build Encodal Player APK (retry Maven rate limits)
+        shell: bash
+        run: |
+          set -uo pipefail
+          for attempt in 1 2 3; do
+            echo "Gradle build attempt $attempt of 3"
+            if gradle assembleDebug --no-daemon --no-configuration-cache -PappVersionCode=${{ github.run_number }}; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              delay=$((attempt * 20))
+              echo "Build failed; waiting ${delay}s before retrying transient dependency/repository failures."
+              sleep "$delay"
+            fi
+          done
+          echo "Gradle build failed after 3 attempts."
+          exit 1
 
       - name: Prepare APK for release
         run: cp app/build/outputs/apk/debug/app-debug.apk EncodalPlayer-v1.0.${{ github.run_number }}.apk
