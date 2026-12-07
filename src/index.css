@@ -1,0 +1,133 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@font-face {
+  font-family: "Space Grotesk";
+  src: url("/fonts/space_grotesk.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  src: url("/fonts/plus_jakarta_sans.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/fonts/jetbrains_mono.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --encodal-bg: #f4f7fc;
+  --encodal-surface: #ffffff;
+  --encodal-surface-elevated: #e8eef8;
+  --encodal-surface-highlight: #dbeafe;
+  --encodal-outline: #cbd5e1;
+  --encodal-outline-variant: #e2e8f0;
+  --encodal-text: #0f172a;
+  --encodal-text-secondary: #334155;
+  --encodal-text-muted: #475569;
+  --encodal-primary: #0051ff;
+  --encodal-on-primary: #ffffff;
+  --encodal-primary-container: #dbeafe;
+  --encodal-on-primary-container: #1e3a8a;
+  --encodal-font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --encodal-display-font: "Space Grotesk", "Plus Jakarta Sans", system-ui, sans-serif;
+  --encodal-mono-font: "JetBrains Mono", ui-monospace, monospace;
+}
+
+.dark {
+  --encodal-bg: #090b0e;
+  --encodal-surface: #101318;
+  --encodal-surface-elevated: #181d25;
+  --encodal-surface-highlight: #222934;
+  --encodal-outline: #303744;
+  --encodal-outline-variant: #1d2944;
+  --encodal-text: #f8fafc;
+  --encodal-text-secondary: #cbd5e1;
+  --encodal-text-muted: #94a3b8;
+  --encodal-primary: #0084ff;
+  --encodal-on-primary: #090b0e;
+  --encodal-primary-container: #172b57;
+  --encodal-on-primary-container: #60a5fa;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--encodal-bg);
+  color: var(--encodal-text);
+  font-family: var(--encodal-font-family);
+}
+
+.font-display {
+  font-family: var(--encodal-display-font);
+}
+
+.font-mono-tabular {
+  font-family: var(--encodal-mono-font);
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes vinyl-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-vinyl {
+  animation: vinyl-spin 6s linear infinite;
+}
+
+.animate-vinyl-paused {
+  animation: vinyl-spin 6s linear infinite;
+  animation-play-state: paused;
+}
+
+@keyframes radar-ping {
+  0% {
+    transform: scale(0.4);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1.25);
+    opacity: 0;
+  }
+}
+
+.animate-radar {
+  animation: radar-ping 1.4s linear infinite;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+}
