@@ -181,7 +181,10 @@ object GitHubUpdateChecker {
           setRequestProperty("Accept-Encoding", "identity")
           setRequestProperty("User-Agent", "EncodalPlayer-Android/${BuildConfig.VERSION_NAME}")
         }
-      val n = if (c.responseCode in 200..299) c.contentLengthLong else 0L
+      val n =
+        if (c.responseCode in 200..299) {
+          c.getHeaderField("Content-Length")?.toLongOrNull() ?: c.contentLength.toLong()
+        } else 0L
       c.disconnect()
       n.coerceAtLeast(0L)
     } catch (_: Exception) {

@@ -86,7 +86,12 @@ object AppUpdater {
             }
             break
           }
-          val total = conn!!.contentLengthLong
+          val total =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+              conn!!.contentLengthLong
+            } else {
+              conn!!.getHeaderField("Content-Length")?.toLongOrNull() ?: conn.contentLength.toLong()
+            }
           var done = 0L
           conn.inputStream.use { input ->
             target.outputStream().use { out ->

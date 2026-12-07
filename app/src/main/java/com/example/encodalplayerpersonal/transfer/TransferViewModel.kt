@@ -323,7 +323,7 @@ class TransferViewModel(private val app: Application) : ViewModel() {
     val pin = state.pinInput
     val deviceName = state.selectedPeer?.name ?: nameForHost(target.first)
     val startedAt = System.currentTimeMillis()
-    val done = ConcurrentHashMap.newKeySet<Uri>()
+    val done = java.util.Collections.newSetFromMap(ConcurrentHashMap<Uri, Boolean>())
     sendJob =
       viewModelScope.launch {
         bytesCounter.set(0L)

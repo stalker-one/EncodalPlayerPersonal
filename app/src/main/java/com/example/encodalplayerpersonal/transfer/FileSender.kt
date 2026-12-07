@@ -33,7 +33,7 @@ private class Part(val item: SendItem, val transferId: Long, val offset: Long, v
  * that travel over parallel TCP connections; small files are sent concurrently with each other.
  */
 class FileSender(private val context: Context) {
-  private val active = ConcurrentHashMap.newKeySet<SocketChannel>()
+  private val active = java.util.Collections.newSetFromMap(ConcurrentHashMap<SocketChannel, Boolean>())
   @Volatile private var cancelled = false
 
   fun cancel() {
