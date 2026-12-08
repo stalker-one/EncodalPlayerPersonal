@@ -516,17 +516,34 @@ class FileReceiver(
         resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
           ?: throw IOException("Cannot create ${sink.name}")
       try {
-        val out =
-          resolver.openOutputStream(uri, "w") ?: throw IOException("Cannot open ${sink.name}")
-        out.use { dst ->
-          FileInputStream(sink.partFile).use { src ->
-            val buf = ByteArray(TransferProtocol.CHUNK_BYTES)
-            while (true) {
-              val n = src.read(buf)
-              if (n <= 0) break
-              dst.write(buf, 0, n)
+        val outPfd = resolver.openFileDescriptor(uri, "w")
+        if (outPfd != null) {
+          outPfd.use { pfd ->
+            FileInputStream(sink.partFile).channel.use { src ->
+              java.io.FileOutputStream(pfd.fileDescriptor).channel.use { dst ->
+                var pos = 0L
+                val totalLen = src.size()
+                while (pos < totalLen) {
+                  val n = src.transferTo(pos, minOf(8L shl 20, totalLen - pos), dst)
+                  if (n <= 0L) break
+                  pos += n
+                }
+              }
             }
-            dst.flush()
+          }
+        } else {
+          val out =
+            resolver.openOutputStream(uri, "w") ?: throw IOException("Cannot open ${sink.name}")
+          out.use { dst ->
+            FileInputStream(sink.partFile).use { src ->
+              val buf = ByteArray(TransferProtocol.CHUNK_BYTES)
+              while (true) {
+                val n = src.read(buf)
+                if (n <= 0) break
+                dst.write(buf, 0, n)
+              }
+              dst.flush()
+            }
           }
         }
         val publishValues = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }

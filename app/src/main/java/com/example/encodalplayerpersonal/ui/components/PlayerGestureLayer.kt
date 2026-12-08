@@ -1,12 +1,17 @@
 package com.example.encodalplayerpersonal.ui.components
 
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioManager
+import android.os.Build
 import android.provider.Settings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -15,9 +20,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -36,6 +39,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -45,14 +50,21 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.encodalplayerpersonal.ui.theme.CobaltBlue
 import com.example.encodalplayerpersonal.ui.theme.ElectricCyan
+import com.example.encodalplayerpersonal.ui.theme.LocalBaseDensity
 import com.example.encodalplayerpersonal.util.formatDuration
 import com.example.encodalplayerpersonal.util.formatSignedDelta
 import kotlin.math.abs
@@ -146,6 +158,7 @@ fun PlayerGestureLayer(
   onSeekTo: (Long) -> Unit,
   onTogglePlayPause: () -> Unit,
   onGestureActiveChanged: (Boolean) -> Unit,
+  onGestureModeChanged: (PlayerGestureMode) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -158,9 +171,50 @@ fun PlayerGestureLayer(
   var gestureSeekTargetMs by remember { mutableLongStateOf(0L) }
   var gestureSeekDeltaMs by remember { mutableLongStateOf(0L) }
   var doubleTapOverlayText by remember { mutableStateOf<String?>(null) }
+  var volumeKeyFlashToken by remember { mutableLongStateOf(0L) }
+  var hardwareVolumeVisible by remember { mutableStateOf(false) }
+
+  // Show the sleek volume bar briefly when hardware volume buttons are pressed, otherwise hide.
+  DisposableEffect(context, audioManager) {
+    val receiver =
+      object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+          if (intent?.action == "android.media.VOLUME_CHANGED_ACTION") {
+            val stream = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", AudioManager.STREAM_MUSIC)
+            if (stream == AudioManager.STREAM_MUSIC) {
+              val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+              val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+              gestureVolumePercent = (curVol.toFloat() / maxVol.toFloat()).coerceIn(0f, 1f)
+              if (gestureMode == PlayerGestureMode.NONE) {
+                hardwareVolumeVisible = true
+                volumeKeyFlashToken = System.nanoTime()
+              }
+            }
+          }
+        }
+      }
+    val filter = IntentFilter("android.media.VOLUME_CHANGED_ACTION")
+    runCatching {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+      } else {
+        @Suppress("UnspecifiedRegisterReceiverFlag")
+        context.registerReceiver(receiver, filter)
+      }
+    }
+    onDispose { runCatching { context.unregisterReceiver(receiver) } }
+  }
+
+  LaunchedEffect(volumeKeyFlashToken) {
+    if (volumeKeyFlashToken > 0L) {
+      delay(1100L)
+      hardwareVolumeVisible = false
+    }
+  }
 
   LaunchedEffect(gestureMode) {
     onGestureActiveChanged(gestureMode != PlayerGestureMode.NONE)
+    onGestureModeChanged(gestureMode)
   }
 
   LaunchedEffect(doubleTapOverlayText) {
@@ -216,6 +270,7 @@ fun PlayerGestureLayer(
                 if (isLocked) return@detectDragGestures
                 activeMode = PlayerGestureMode.NONE
                 gestureMode = PlayerGestureMode.NONE
+                hardwareVolumeVisible = false
                 startX = startOffset.x
                 accumulatedDx = 0f
                 accumulatedDy = 0f
@@ -312,97 +367,105 @@ fun PlayerGestureLayer(
           }
     )
 
-    // Gesture HUD Feedback
-    if (gestureMode != PlayerGestureMode.NONE) {
-      val hudAlignment =
-        when (gestureMode) {
-          PlayerGestureMode.BRIGHTNESS -> Alignment.CenterStart
-          PlayerGestureMode.VOLUME -> Alignment.CenterEnd
-          else -> Alignment.Center
-        }
-      Surface(
-        color = Color.Black.copy(alpha = 0.80f),
-        shape = RoundedCornerShape(18.dp),
-        modifier =
-          Modifier.align(hudAlignment)
-            .padding(horizontal = 24.dp)
-            .border(1.dp, ElectricCyan.copy(alpha = 0.55f), RoundedCornerShape(18.dp))
-            .testTag("player_gesture_hud"),
+    CompositionLocalProvider(LocalDensity provides LocalBaseDensity.current) {
+      // Sleek vertical glowing Volume bar — visible ONLY while volume is being set
+      val showVolumeBar = gestureMode == PlayerGestureMode.VOLUME || (hardwareVolumeVisible && !isLocked)
+      AnimatedVisibility(
+        visible = showVolumeBar,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = Modifier.align(Alignment.CenterStart).padding(start = 24.dp),
       ) {
-        when (gestureMode) {
-          PlayerGestureMode.BRIGHTNESS -> {
-            val icon =
-              when {
-                gestureBrightness < 0.3f -> Icons.Default.BrightnessLow
-                gestureBrightness < 0.7f -> Icons.Default.BrightnessMedium
-                else -> Icons.Default.BrightnessHigh
-              }
-            GestureMeterContent(
-              icon = icon,
-              label = "Brightness ${(gestureBrightness * 100).roundToInt()}%",
-              progress = gestureBrightness,
+        val volIcon =
+          if (gestureVolumePercent <= 0.01f) Icons.AutoMirrored.Filled.VolumeOff
+          else Icons.AutoMirrored.Filled.VolumeUp
+        VerticalGlowingBar(
+          icon = volIcon,
+          contentDescription = "Volume",
+          progress = gestureVolumePercent,
+          modifier = Modifier.testTag("player_gesture_hud"),
+        )
+      }
+
+      // Sleek vertical glowing Brightness bar — visible ONLY while brightness is being set
+      val showBrightnessBar = gestureMode == PlayerGestureMode.BRIGHTNESS
+      AnimatedVisibility(
+        visible = showBrightnessBar,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = Modifier.align(Alignment.CenterEnd).padding(end = 24.dp),
+      ) {
+        val brightIcon =
+          when {
+            gestureBrightness < 0.3f -> Icons.Default.BrightnessLow
+            gestureBrightness < 0.7f -> Icons.Default.BrightnessMedium
+            else -> Icons.Default.BrightnessHigh
+          }
+        VerticalGlowingBar(
+          icon = brightIcon,
+          contentDescription = "Brightness",
+          progress = gestureBrightness,
+          modifier = Modifier.testTag("player_gesture_hud"),
+        )
+      }
+
+      // Horizontal drag Seek feedback
+      if (gestureMode == PlayerGestureMode.SEEK) {
+        Surface(
+          color = Color.Black.copy(alpha = 0.76f),
+          shape = RoundedCornerShape(16.dp),
+          modifier =
+            Modifier.align(Alignment.Center)
+              .border(1.dp, ElectricCyan.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+              .testTag("player_gesture_hud"),
+        ) {
+          Column(
+            modifier = Modifier.padding(horizontal = 24.dp, vertical = 14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+          ) {
+            Text(
+              text = formatDuration(gestureSeekTargetMs),
+              style = MaterialTheme.typography.headlineSmall,
+              color = ElectricCyan,
+            )
+            Text(
+              text = formatSignedDelta(gestureSeekDeltaMs),
+              style = MaterialTheme.typography.labelMedium,
+              color = Color.White,
             )
           }
-          PlayerGestureMode.VOLUME -> {
-            val icon =
-              if (gestureVolumePercent <= 0.01f) Icons.AutoMirrored.Filled.VolumeOff
-              else Icons.AutoMirrored.Filled.VolumeUp
-            GestureMeterContent(
-              icon = icon,
-              label = "Volume ${(gestureVolumePercent * 100).roundToInt()}%",
-              progress = gestureVolumePercent,
-            )
-          }
-          PlayerGestureMode.SEEK -> {
-            Column(
-              modifier = Modifier.padding(horizontal = 24.dp, vertical = 14.dp),
-              horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-              Text(
-                text = formatDuration(gestureSeekTargetMs),
-                style = MaterialTheme.typography.headlineSmall,
-                color = ElectricCyan,
-              )
-              Text(
-                text = formatSignedDelta(gestureSeekDeltaMs),
-                style = MaterialTheme.typography.labelMedium,
-                color = Color.White,
-              )
-            }
-          }
-          PlayerGestureMode.NONE -> {}
         }
       }
-    }
 
-    // Double-Tap Burst Pill
-    AnimatedVisibility(
-      visible = doubleTapOverlayText != null,
-      enter = fadeIn(),
-      exit = fadeOut(),
-      modifier = Modifier.align(Alignment.Center),
-    ) {
-      Surface(
-        color = Color.Black.copy(alpha = 0.78f),
-        shape = RoundedCornerShape(16.dp),
-        modifier = Modifier.border(1.dp, ElectricCyan, RoundedCornerShape(16.dp)),
+      // Double-Tap Burst Pill
+      AnimatedVisibility(
+        visible = doubleTapOverlayText != null,
+        enter = fadeIn(),
+        exit = fadeOut(),
+        modifier = Modifier.align(Alignment.Center),
       ) {
-        Row(
-          modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        Surface(
+          color = Color.Black.copy(alpha = 0.76f),
+          shape = RoundedCornerShape(16.dp),
+          modifier = Modifier.border(1.dp, ElectricCyan, RoundedCornerShape(16.dp)),
         ) {
-          val isForward = doubleTapOverlayText?.startsWith("+") == true
-          Icon(
-            imageVector = if (isForward) Icons.Default.FastForward else Icons.Default.FastRewind,
-            contentDescription = null,
-            tint = ElectricCyan,
-          )
-          Text(
-            text = doubleTapOverlayText ?: "",
-            style = MaterialTheme.typography.titleMedium,
-            color = Color.White,
-          )
+          Row(
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            val isForward = doubleTapOverlayText?.startsWith("+") == true
+            Icon(
+              imageVector = if (isForward) Icons.Default.FastForward else Icons.Default.FastRewind,
+              contentDescription = null,
+              tint = ElectricCyan,
+            )
+            Text(
+              text = doubleTapOverlayText ?: "",
+              style = MaterialTheme.typography.titleMedium,
+              color = Color.White,
+            )
+          }
         }
       }
     }
@@ -421,32 +484,78 @@ private fun resolveInitialWindowBrightness(activity: Activity?, context: Context
   }
 }
 
+/**
+ * Sleek vertical glowing cyan bar with icon underneath, shown only while actively adjusting
+ * volume or brightness.
+ */
 @Composable
-private fun GestureMeterContent(
+private fun VerticalGlowingBar(
   icon: ImageVector,
-  label: String,
+  contentDescription: String,
   progress: Float,
+  modifier: Modifier = Modifier,
 ) {
+  val clamped = progress.coerceIn(0f, 1f)
   Column(
-    modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp).width(148.dp),
+    modifier = modifier.padding(vertical = 8.dp),
     horizontalAlignment = Alignment.CenterHorizontally,
-    verticalArrangement = Arrangement.spacedBy(8.dp),
+    verticalArrangement = Arrangement.spacedBy(10.dp),
   ) {
-    Icon(icon, contentDescription = label, tint = ElectricCyan, modifier = Modifier.size(28.dp))
-    Text(label, style = MaterialTheme.typography.titleSmall, color = Color.White)
-    Box(
-      modifier =
-        Modifier.fillMaxWidth()
-          .height(6.dp)
-          .clip(RoundedCornerShape(3.dp))
-          .background(Color.White.copy(alpha = 0.22f)),
-    ) {
-      Box(
-        modifier =
-          Modifier.fillMaxWidth(progress.coerceIn(0f, 1f))
-            .fillMaxHeight()
-            .background(ElectricCyan),
+    Canvas(modifier = Modifier.width(22.dp).height(152.dp)) {
+      val barWidth = 7.dp.toPx()
+      val left = (size.width - barWidth) / 2f
+      val radius = CornerRadius(barWidth / 2f, barWidth / 2f)
+
+      // Dark translucent capsule background + crisp light outline
+      drawRoundRect(
+        color = Color.Black.copy(alpha = 0.45f),
+        topLeft = Offset(left, 0f),
+        size = Size(barWidth, size.height),
+        cornerRadius = radius,
       )
+      drawRoundRect(
+        color = Color.White.copy(alpha = 0.65f),
+        topLeft = Offset(left, 0f),
+        size = Size(barWidth, size.height),
+        cornerRadius = radius,
+        style = Stroke(width = 1.dp.toPx()),
+      )
+
+      val fillHeight = (size.height * clamped).coerceAtLeast(if (clamped > 0f) barWidth else 0f)
+      if (fillHeight > 0f) {
+        val topY = size.height - fillHeight
+        // Soft cyan glow halo around active fill
+        drawRoundRect(
+          brush =
+            Brush.verticalGradient(
+              colors = listOf(Color(0xFF7BE8FF).copy(alpha = 0.35f), ElectricCyan.copy(alpha = 0.25f)),
+              startY = topY,
+              endY = size.height,
+            ),
+          topLeft = Offset(left - 4.dp.toPx(), (topY - 2.dp.toPx()).coerceAtLeast(0f)),
+          size = Size(barWidth + 8.dp.toPx(), (fillHeight + 4.dp.toPx()).coerceAtMost(size.height)),
+          cornerRadius = CornerRadius(barWidth, barWidth),
+        )
+        // Bright cyan core fill
+        drawRoundRect(
+          brush =
+            Brush.verticalGradient(
+              colors = listOf(Color(0xFFB5F5FF), ElectricCyan, CobaltBlue),
+              startY = topY,
+              endY = size.height,
+            ),
+          topLeft = Offset(left, topY),
+          size = Size(barWidth, fillHeight),
+          cornerRadius = radius,
+        )
+      }
     }
+
+    Icon(
+      imageVector = icon,
+      contentDescription = contentDescription,
+      tint = Color.White,
+      modifier = Modifier.size(24.dp),
+    )
   }
 }

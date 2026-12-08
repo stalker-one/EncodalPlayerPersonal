@@ -163,6 +163,7 @@ private data class TopLevelTab(
 
 class MainActivity : ComponentActivity() {
   private val externalLaunchUri = mutableStateOf<String?>(null)
+  private val isInPipModeState = mutableStateOf(false)
 
   /** Set by the UI while a video is playing and "pop-up when leaving" is enabled. */
   @Volatile var pipArmed = false
@@ -174,6 +175,14 @@ class MainActivity : ComponentActivity() {
         enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build())
       }
     }
+  }
+
+  override fun onPictureInPictureModeChanged(
+    isInPictureInPictureMode: Boolean,
+    newConfig: android.content.res.Configuration,
+  ) {
+    super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+    isInPipModeState.value = isInPictureInPictureMode
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -230,6 +239,7 @@ class MainActivity : ComponentActivity() {
           playerViewModel = playerViewModel,
           externalUri = externalLaunchUri.value,
           onConsumedExternalUri = { externalLaunchUri.value = null },
+          isInPipMode = isInPipModeState.value,
         )
       }
     }
@@ -254,6 +264,7 @@ private fun EncodalAppShell(
   playerViewModel: PlayerViewModel,
   externalUri: String?,
   onConsumedExternalUri: () -> Unit,
+  isInPipMode: Boolean = false,
 ) {
   val context = LocalContext.current
   val mediaPermissionLauncher =
@@ -447,7 +458,6 @@ private fun EncodalAppShell(
     listOf(
       TopLevelTab(LibraryRoute, R.string.nav_library, Icons.Filled.FolderOpen, Icons.Outlined.FolderOpen, "nav_library"),
       TopLevelTab(MusicRoute, R.string.nav_playlists, Icons.Filled.Album, Icons.Outlined.Album, "nav_music"),
-      TopLevelTab(StreamsRoute, R.string.nav_streams, Icons.Filled.Sensors, Icons.Outlined.Sensors, "nav_streams"),
       TopLevelTab(TransferRoute, R.string.nav_transfer, Icons.Filled.Share, Icons.Outlined.Share, "nav_transfer"),
       TopLevelTab(MeRoute, R.string.nav_me, Icons.Default.Person, Icons.Outlined.Person, "nav_me"),
     )
@@ -1068,6 +1078,8 @@ private fun EncodalAppShell(
                 },
                 onSubtitleSizeChange = { libraryViewModel.setSubtitleFontSize(it) },
                 onBack = { navController.popBackStack() },
+                onShare = { e -> MediaFileOps.share(context, e.uri, e.title, e.mimeType) },
+                isInPipMode = isInPipMode,
               )
             }
           }
